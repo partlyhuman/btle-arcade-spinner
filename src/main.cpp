@@ -13,7 +13,7 @@
 #include "config.h"
 #include "log.h"
 
-enum class Mode { MAME, Keyboard, /*AnalogStick,*/ SIZE };
+enum class Mode { MAME, Keyboard, AnalogStick, SIZE };
 static Mode mode = Mode::MAME;
 
 static const char* TAG = "MAIN";
@@ -35,6 +35,23 @@ static std::optional<uint8_t> currentKey;
 static bool lastPressed = false;
 static int64_t lastCount = 0;
 
+void beginCompositeHid(Mode m) {
+  BLEHostConfiguration hostConfig;
+  switch (m) {
+    case Mode::MAME:
+    case Mode::Keyboard:
+      hostConfig.setPid(0xe389);
+      compositeHID.addDevice(keyboard);
+      compositeHID.addDevice(mouse);
+      break;
+    case Mode::AnalogStick:
+      hostConfig.setPid(0xe38a);
+      compositeHID.addDevice(gamepad);
+      break;
+  }
+  compositeHID.begin(hostConfig);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -54,39 +71,21 @@ void setup() {
   mouseConfig.setAutoReport(false);
   mouse = new MouseDevice(mouseConfig);
 
-  // GamepadConfiguration gamepadConfig;
-  // gamepadConfig.setControllerType(CONTROLLER_TYPE_GAMEPAD);
-  // gamepadConfig.setAutoReport(false);
-  // static_assert(INT16_MAX == 32767);
-  // gamepadConfig.setAxesMin(-INT16_MIN);
-  // gamepadConfig.setAxesMax(INT16_MAX);
-  // gamepadConfig.setWhichAxes(true, true, false, false, false, false, false,
-  //                            false);
-  // gamepadConfig.setButtonCount(2);
-  // gamepadConfig.setHatSwitchCount(0);
-  // gamepadConfig.setIncludeXAxis(true);
-  // gamepadConfig.setIncludeYAxis(true);
-  // gamepad = new GamepadDevice(gamepadConfig);
+  GamepadConfiguration gamepadConfig;
+  gamepadConfig.setControllerType(CONTROLLER_TYPE_GAMEPAD);
+  gamepadConfig.setAutoReport(false);
+  static_assert(INT16_MAX == 32767);
+  gamepadConfig.setAxesMin(-INT16_MIN);
+  gamepadConfig.setAxesMax(INT16_MAX);
+  gamepadConfig.setWhichAxes(true, true, false, false, false, false, false,
+                             false);
+  gamepadConfig.setButtonCount(2);
+  gamepadConfig.setHatSwitchCount(0);
+  gamepadConfig.setIncludeXAxis(true);
+  gamepadConfig.setIncludeYAxis(true);
+  gamepad = new GamepadDevice(gamepadConfig);
 
-  // add them all now so we don't have to reconfigure, repair
-  compositeHID.addDevice(mouse);
-  compositeHID.addDevice(keyboard);
-  // compositeHID.addDevice(gamepad);
-
-  // switch (mode) {
-  //   case Mode::MAME:
-  //     compositeHID.addDevice(keyboard);
-  //     compositeHID.addDevice(mouse);
-  //     break;
-  //   case Mode::Keyboard:
-  //     compositeHID.addDevice(keyboard);
-  //     break;
-  //   case Mode::AnalogStick:
-  //     compositeHID.addDevice(gamepad);
-  //     break;
-  // }
-
-  compositeHID.begin();
+  beginCompositeHid(mode);
 
   encoder.attachHalfQuad(PIN_ENCODER_GREEN, PIN_ENCODER_YELLOW);
   encoder.setCount(0);
@@ -103,9 +102,11 @@ void updateMode() {}
 void loop() {
   if (digitalRead(0) == LOW) {
     mode = static_cast<Mode>(((size_t)mode + 1) % (size_t)Mode::SIZE);
-    LOGI(TAG, "Changing mode to %d", (ushort)mode);
+    LOGI(TAG, "Changing mode to %d and rebooting", (ushort)mode);
     prefs.putUShort("mode", (ushort)mode);
-    delay(1500);
+    compositeHID.end();
+    delay(100);
+    ESP.restart();
     return;
   }
 
@@ -153,17 +154,17 @@ void loop() {
         }
       }
       break;
-      // case Mode::AnalogStick: {
-      //   float floatValue =
-      //       std::clamp((float)bigDelta / GAMEPAD_DOWNSCALE, -1.0f, 1.0f);
-      //   int16_t value = floatValue * (INT16_MAX - 1);
-      //   static int16_t lastValue = 0;
-      //   if (value == 0 && lastValue == 0) break;
-      //   lastValue = value;
-      //   gamepad->setAxes(value);
-      //   gamepad->sendGamepadReport();
-      //   break;
-      // }
+    case Mode::AnalogStick: {
+      float floatValue =
+          std::clamp((float)bigDelta / GAMEPAD_DOWNSCALE, -1.0f, 1.0f);
+      int16_t value = floatValue * (INT16_MAX - 1);
+      static int16_t lastValue = 0;
+      if (value == 0 && lastValue == 0) break;
+      lastValue = value;
+      gamepad->setAxes(value);
+      gamepad->sendGamepadReport();
+      break;
+    }
   }
 
   pressed = digitalRead(PIN_BUTTON_A) == LOW;
@@ -181,10 +182,10 @@ void loop() {
                 : keyboard->keyRelease(KEY_SPACE);
         keyboard->sendKeyReport();
         break;
-        // case Mode::AnalogStick:
-        //   pressed ? gamepad->press() : gamepad->release();
-        //   gamepad->sendGamepadReport();
-        //   break;
+      case Mode::AnalogStick:
+        pressed ? gamepad->press() : gamepad->release();
+        gamepad->sendGamepadReport();
+        break;
     }
   }
 
