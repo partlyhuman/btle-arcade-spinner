@@ -14,14 +14,25 @@
 #include "log.h"
 
 enum class Mode { MAME, Keyboard, AnalogStick, SIZE };
+constexpr std::array<const char*, static_cast<size_t>(Mode::SIZE)> ModeNames{
+    "Mame", "Keyboard", "AnalogStick"};
+constexpr const char* to_string(Mode m) {
+  return ModeNames[static_cast<size_t>(m)];
+}
 static Mode mode = Mode::MAME;
 
 static const char* TAG = "MAIN";
 
+const int ENC_PER_REVOLUTION = 600;
 const int FPS = 45;
 const int MOUSE_DOWNSCALE = 4;
 const float GAMEPAD_DOWNSCALE = 2.25f * FPS;
+const float KEYBOARD_SPEED_SEC_PER_REVOLUTION = 0.33f;
+const int64_t KEYBOARD_SPEED_ENC_PER_SEC =
+    ENC_PER_REVOLUTION / KEYBOARD_SPEED_SEC_PER_REVOLUTION;
 const uint8_t KEY_BUTTON_A = KEY_LEFTCTRL;
+const bool MOUSE_AXIS_Y = false;
+
 static ESP32Encoder encoder;
 static KeyboardDevice* keyboard;
 static MouseDevice* mouse;
@@ -29,9 +40,7 @@ static GamepadDevice* gamepad;
 static BleCompositeHID compositeHID("BTLE Spinner", "Partlyhuman", 100);
 static Preferences prefs;
 
-static bool mouseAxisY = false;
 static bool pressed = false;
-static std::optional<uint8_t> currentKey;
 static bool lastPressed = false;
 static int64_t lastCount = 0;
 
@@ -49,6 +58,8 @@ void beginCompositeHid(Mode m) {
       compositeHID.addDevice(gamepad);
       break;
   }
+  compositeHID.deviceName =
+      compositeHID.deviceName + " (" + to_string(m) + " mode)";
   compositeHID.begin(hostConfig);
 }
 
@@ -62,6 +73,10 @@ void setup() {
       mode = (Mode)prefs.getUShort("mode");
     }
   }
+
+  // XXX debug only
+  // mode = Mode::Keyboard;
+  // prefs.putUShort("mode", (ushort)mode);
 
   KeyboardConfiguration keyboardConfig;
   keyboardConfig.setAutoReport(false);
@@ -97,8 +112,6 @@ void setup() {
   Serial.println("Setup complete");
 }
 
-void updateMode() {}
-
 void loop() {
   if (digitalRead(0) == LOW) {
     mode = static_cast<Mode>(((size_t)mode + 1) % (size_t)Mode::SIZE);
@@ -122,7 +135,7 @@ void loop() {
       if (abs(mouseDelta) > 0) {
         // LOGI(TAG, "%lld -> %lld %lld %d\n", lastCount, count, bigDelta,
         // delta);
-        if (mouseAxisY) {
+        if (MOUSE_AXIS_Y) {
           mouse->mouseMove(0, mouseDelta);
         } else {
           mouse->mouseMove(mouseDelta, 0);
@@ -130,30 +143,47 @@ void loop() {
         mouse->sendMouseReport();
       }
       break;
-    case Mode::Keyboard:
-      if (mouseDelta == 0) {
-        if (currentKey) {
-          keyboard->keyRelease(*currentKey);
-          keyboard->sendKeyReport();
-          currentKey.reset();
-          LOGI(TAG, "keyup");
+    case Mode::Keyboard: {
+      static int currentDirection = 0;
+      // static std::optional<uint8_t> currentKey;
+      static int64_t keyboardVirtualCount = 0;
+      static auto lastTime = millis();
+      auto time = millis();
+
+      auto virtualStep = KEYBOARD_SPEED_ENC_PER_SEC * (time - lastTime) / 1000;
+      keyboardVirtualCount += currentDirection * virtualStep;
+
+      auto virtualDelta = count - keyboardVirtualCount;
+      // By only moving if it's more than a single frame's worth of movement, we
+      // avoid bouncing back and forth
+      int nextDirection =
+          (virtualDelta > -virtualStep && virtualDelta < virtualStep)
+              ? 0
+              : (virtualDelta > 0 ? 1 : -1);
+
+      // Serial.printf("\nreal=%lld virt=%lld virtDelta=%lld dir=%d->%d ",
+      // count,
+      //               keyboardVirtualCount, virtualDelta, currentDirection,
+      //               nextDirection);
+
+      if (currentDirection != nextDirection) {
+        if (currentDirection != 0) {
+          auto currentKey = currentDirection > 0 ? KEY_RIGHT : KEY_LEFT;
+          // Serial.printf("KEYUP %d ", currentKey);
+          keyboard->keyRelease(currentKey);
         }
-      } else {
-        auto key = mouseDelta > 0 ? KEY_RIGHT : KEY_LEFT;
-        if (!currentKey) {
-          keyboard->keyPress(key);
-          keyboard->sendKeyReport();
-          currentKey = key;
-          LOGI(TAG, "keypress %d", key);
-        } else if (*currentKey != key) {
-          keyboard->keyRelease(*currentKey);
-          keyboard->keyPress(key);
-          keyboard->sendKeyReport();
-          LOGI(TAG, "keyup-keypress %d", key);
-          currentKey = key;
+        if (nextDirection != 0) {
+          auto nextKey = nextDirection > 0 ? KEY_RIGHT : KEY_LEFT;
+          // Serial.printf("KEYDOWN %d ", nextKey);
+          keyboard->keyPress(nextKey);
         }
+        keyboard->sendKeyReport();
+        currentDirection = nextDirection;
       }
+
+      lastTime = time;
       break;
+    }
     case Mode::AnalogStick: {
       float floatValue =
           std::clamp((float)bigDelta / GAMEPAD_DOWNSCALE, -1.0f, 1.0f);
